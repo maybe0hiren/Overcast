@@ -138,6 +138,7 @@ class TransferManager extends ChangeNotifier {
   int _counter = 0;
   DateTime _lastUiNotify = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _trailingNotifyTimer;
+  bool _disposed = false;
 
   TransferManager({
     required this.api,
@@ -173,14 +174,16 @@ class TransferManager extends ChangeNotifier {
   }
 
   void _notifyThrottled({bool force = false}) {
+    if (_disposed) return;
     final now = DateTime.now();
     if (force ||
         now.difference(_lastUiNotify) >= const Duration(milliseconds: 110)) {
       _lastUiNotify = now;
       _trailingNotifyTimer?.cancel();
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     } else if (_trailingNotifyTimer == null || !_trailingNotifyTimer!.isActive) {
       _trailingNotifyTimer = Timer(const Duration(milliseconds: 120), () {
+        if (_disposed) return;
         _lastUiNotify = DateTime.now();
         notifyListeners();
       });
@@ -328,6 +331,7 @@ class TransferManager extends ChangeNotifier {
   }
 
   void _pumpQueue() {
+    if (_disposed) return;
     while (_activeCount < maxConcurrentTransfers) {
       final nextIndex =
           _tasks.lastIndexWhere((t) => t.state == TransferState.queued);
@@ -892,6 +896,7 @@ class TransferManager extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _trailingNotifyTimer?.cancel();
     for (final t in _tasks) {
       t.activeCancelToken?.cancel('Disposed');

@@ -29,9 +29,13 @@ from werkzeug.utils import secure_filename
 
 import database.dbHandlers as dbHandlers
 import database.dbTrashHandlers as dbTrashHandlers
+import functions.previewHandlers as previewHandlers
+import functions.previewWorker as previewWorkerModule
 import functions.stringPlay as stringPlay
 import functions.textFileHandlers as textFileHandlers
 import functions.trashHandeling as trashHandeling
+
+previewWorker = previewWorkerModule.previewWorker
 
 
 HOST = os.getenv("HOST", "127.0.0.1")
@@ -107,6 +111,9 @@ def initialise():
         raise RuntimeError("Database initialization failed")
 
     cleanupAbandonedTempFiles()
+
+    if os.getenv("PREVIEW_WORKER_AUTOSTART", "1") != "0":
+        previewWorker.start()
 
 
 def normalisePath(filePath: str):
@@ -465,6 +472,9 @@ def editFilePath(uniqueID, newPath, newName):
         )
         return None
 
+    movedThumb = previewHandlers.moveThumbnail(uniqueID, result)
+    dbHandlers.migratePreviewJobUid(uniqueID, result, movedThumb)
+
     return result
 
 
@@ -509,7 +519,108 @@ def restoreFile(uniqueID):
         )
         return None
 
+    movedThumb = previewHandlers.moveThumbnail(uniqueID, result)
+    dbHandlers.migratePreviewJobUid(uniqueID, result, movedThumb)
+
     return result
+
+
+def _buildPreviewStatusPayload(fileRecord: dict, job: dict = None, autoEnqueue: bool = False) -> dict:
+    uid = fileRecord["UniqueID"]
+    sha = str(fileRecord.get("SHA256") or "")
+    mediaType = previewHandlers.getMediaType(
+        fileRecord.get("FileName", ""),
+        fileRecord.get("Format", ""),
+        fileRecord.get("MimeType"),
+    )
+
+    if mediaType is None:
+        return {
+            "uid": uid,
+            "status": "unavailable",
+            "mediaType": None,
+            "thumbnailUrl": None,
+            "version": sha[:16] if sha else "",
+            "retryCount": 0,
+            "error": None,
+        }
+
+    thumbExists = False
+    try:
+        thumbPath = previewHandlers.getThumbnailPath(uid)
+        thumbExists = thumbPath.exists() and thumbPath.stat().st_size > 0
+    except ValueError:
+        thumbExists = False
+
+    # If file content changed compared to existing job, invalidate stale thumbnail
+    if job is not None and sha and job.get("FileSHA256") and job["FileSHA256"] != sha:
+        job = None
+        thumbExists = False
+
+    if thumbExists and (job is None or job.get("Status") == "completed"):
+        ver = sha[:16] if sha else str(int(thumbPath.stat().st_mtime))
+        return {
+            "uid": uid,
+            "status": "ready",
+            "mediaType": mediaType,
+            "thumbnailUrl": f"/api/files/{uid}/thumbnail?v={ver}",
+            "version": ver,
+            "retryCount": int(job["RetryCount"]) if job else 0,
+            "error": None,
+        }
+
+    if job is not None:
+        rawStatus = job.get("Status")
+        if rawStatus == "running":
+            mapped = "processing"
+        elif rawStatus == "pending":
+            mapped = "pending"
+        elif rawStatus == "failed":
+            mapped = "failed"
+        elif rawStatus == "completed":
+            # Thumbnail file disappeared from disk; re-queue if requested
+            if autoEnqueue:
+                previewWorker.enqueue_for_file(fileRecord, from_upload=False, force=True)
+            mapped = "pending"
+        else:
+            mapped = "pending"
+
+        return {
+            "uid": uid,
+            "status": mapped,
+            "mediaType": mediaType,
+            "thumbnailUrl": None,
+            "version": sha[:16] if sha else "",
+            "retryCount": int(job.get("RetryCount") or 0),
+            "error": job.get("ErrorMessage") if mapped == "failed" else None,
+        }
+
+    if autoEnqueue and fileRecord.get("FilePath") != "Trash/":
+        previewWorker.enqueue_for_file(fileRecord, from_upload=False)
+
+    return {
+        "uid": uid,
+        "status": "pending",
+        "mediaType": mediaType,
+        "thumbnailUrl": None,
+        "version": sha[:16] if sha else "",
+        "retryCount": 0,
+        "error": None,
+    }
+
+
+def _enrichFilesWithPreviewStatus(files: list) -> list:
+    if not files:
+        return files
+    uids = [f["UniqueID"] for f in files if f.get("UniqueID")]
+    jobsByUid = dbHandlers.getPreviewJobsByUids(uids)
+    for item in files:
+        uid = item.get("UniqueID")
+        info = _buildPreviewStatusPayload(item, jobsByUid.get(uid), autoEnqueue=False)
+        item["PreviewStatus"] = info["status"]
+        if info["thumbnailUrl"]:
+            item["ThumbnailUrl"] = info["thumbnailUrl"]
+    return files
 
 
 @app.after_request
@@ -521,13 +632,13 @@ def addCorsHeaders(response):
         response.headers["Vary"] = "Origin"
 
     response.headers["Access-Control-Allow-Headers"] = (
-        "Content-Type, Authorization, Range, X-Chunk-SHA256, X-Chunk-Index"
+        "Content-Type, Authorization, Range, X-Chunk-SHA256, X-Chunk-Index, If-None-Match"
     )
     response.headers["Access-Control-Allow-Methods"] = (
         "GET, POST, PUT, DELETE, OPTIONS"
     )
     response.headers["Access-Control-Expose-Headers"] = (
-        "Content-Length, Content-Range, Accept-Ranges, Content-Disposition"
+        "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag"
     )
 
     return response
@@ -564,6 +675,7 @@ def health():
         "storage": storageOK,
         "chunkUploadSize": DEFAULT_CHUNK_UPLOAD_SIZE,
         "maxUploadSize": MAX_UPLOAD_SIZE,
+        "previewQueue": previewWorker.get_queue_overview(),
     })
 
 
@@ -586,7 +698,8 @@ def listFiles():
         if filePath:
             filePath = normalisePath(filePath)
 
-        return jsonify(dbHandlers.getFiles(filePath))
+        files = dbHandlers.getFiles(filePath)
+        return jsonify(_enrichFilesWithPreviewStatus(files))
 
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
@@ -599,6 +712,7 @@ def getFile(uniqueID):
     if file is None:
         return jsonify({"error": "File not found"}), 404
 
+    _enrichFilesWithPreviewStatus([file])
     return jsonify(file)
 
 
@@ -621,7 +735,13 @@ def uploadFile():
     if UID is None:
         return jsonify({"error": "Could not save file (already exists or invalid)"}), 409
 
-    return jsonify(dbHandlers.getFile(UID)), 201
+    record = dbHandlers.getFile(UID)
+    if record is not None:
+        # Enqueue thumbnail generation asynchronously; never block the upload response
+        previewWorker.enqueue_for_file(record, from_upload=True)
+        _enrichFilesWithPreviewStatus([record])
+
+    return jsonify(record), 201
 
 
 # --- Feature 1: Chunked Upload Protocol Endpoints ---
@@ -1116,7 +1236,13 @@ def completeChunkedUpload(uploadID):
         cleanupSessionFiles(uploadID)
         dbHandlers.deleteUploadSession(uploadID)
 
-        return jsonify(dbHandlers.getFile(addedUID)), 201
+        record = dbHandlers.getFile(addedUID)
+        if record is not None:
+            # Enqueue thumbnail generation asynchronously; never block upload finalization
+            previewWorker.enqueue_for_file(record, from_upload=True)
+            _enrichFilesWithPreviewStatus([record])
+
+        return jsonify(record), 201
 
     except Exception as e:
         print(f"Failed to assemble chunked upload {uploadID}: {e}")
@@ -1224,6 +1350,7 @@ def bulkDeleteFiles():
                 continue
 
             if dbHandlers.permanentlyDelete(uid) == 0:
+                previewHandlers.deleteThumbnail(uid)
                 succeeded.append(uid)
             else:
                 failed.append({"id": uid, "error": "Database delete failed"})
@@ -1484,6 +1611,148 @@ def previewFile(uniqueID):
     )
 
 
+@app.get("/api/files/<uniqueID>/thumbnail")
+def getThumbnail(uniqueID):
+    if not previewHandlers.isSafeUid(uniqueID):
+        return jsonify({"error": "Invalid file ID"}), 400
+
+    fileRecord = dbHandlers.getFile(uniqueID)
+    if fileRecord is None or fileRecord.get("FilePath") == "Trash/":
+        return jsonify({"error": "File not found"}), 404
+
+    mediaType = previewHandlers.getMediaType(
+        fileRecord.get("FileName", ""),
+        fileRecord.get("Format", ""),
+        fileRecord.get("MimeType"),
+    )
+    if mediaType is None:
+        return jsonify({
+            "uid": uniqueID,
+            "status": "unavailable",
+            "error": "Thumbnail unavailable for this file type",
+        }), 404
+
+    job = dbHandlers.getPreviewJobByUid(uniqueID)
+    statusInfo = _buildPreviewStatusPayload(fileRecord, job, autoEnqueue=True)
+
+    if statusInfo["status"] != "ready":
+        code = 202 if statusInfo["status"] in ("pending", "processing") else 404
+        return jsonify(statusInfo), code
+
+    try:
+        thumbPath = previewHandlers.getThumbnailPath(uniqueID)
+    except ValueError:
+        return jsonify({"error": "Invalid thumbnail path"}), 400
+
+    if not thumbPath.exists():
+        previewWorker.enqueue_for_file(fileRecord, from_upload=False, force=True)
+        return jsonify({"uid": uniqueID, "status": "pending"}), 202
+
+    stat = thumbPath.stat()
+    etag = f'"{uniqueID}-{statusInfo["version"]}-{stat.st_mtime_ns}"'
+    if request.headers.get("If-None-Match") == etag:
+        resp = Response(status=304)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=604800"
+        return resp
+
+    resp = send_file(
+        thumbPath,
+        mimetype="image/jpeg",
+        conditional=True,
+    )
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
+
+
+@app.get("/api/files/<uniqueID>/preview-status")
+def getFilePreviewStatus(uniqueID):
+    if not previewHandlers.isSafeUid(uniqueID):
+        return jsonify({"error": "Invalid file ID"}), 400
+
+    fileRecord = dbHandlers.getFile(uniqueID)
+    if fileRecord is None:
+        return jsonify({"error": "File not found"}), 404
+
+    job = dbHandlers.getPreviewJobByUid(uniqueID)
+    statusInfo = _buildPreviewStatusPayload(fileRecord, job, autoEnqueue=True)
+    return jsonify(statusInfo), 200
+
+
+@app.post("/api/files/<uniqueID>/thumbnail/retry")
+def retryFileThumbnail(uniqueID):
+    if not previewHandlers.isSafeUid(uniqueID):
+        return jsonify({"error": "Invalid file ID"}), 400
+
+    fileRecord = dbHandlers.getFile(uniqueID)
+    if fileRecord is None or fileRecord.get("FilePath") == "Trash/":
+        return jsonify({"error": "File not found"}), 404
+
+    job = previewWorker.enqueue_for_file(fileRecord, from_upload=False, force=True)
+    if job is None:
+        return jsonify({
+            "uid": uniqueID,
+            "status": "unavailable",
+        }), 400
+
+    return jsonify({
+        "uid": uniqueID,
+        "status": "pending",
+        "jobId": job["JobID"],
+    }), 202
+
+
+@app.route("/api/previews/status", methods=["POST", "GET"])
+def batchPreviewStatus():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        rawIds = data.get("fileIds") or []
+        if not isinstance(rawIds, list):
+            return jsonify({"error": "fileIds must be a list"}), 400
+    else:
+        idsParam = request.args.get("ids", "")
+        rawIds = [x.strip() for x in idsParam.split(",") if x.strip()]
+
+    # Bound batch size to protect backend resources
+    uids = []
+    seen = set()
+    for raw in rawIds[:500]:
+        uid = str(raw or "").strip()
+        if uid and uid not in seen and previewHandlers.isSafeUid(uid):
+            seen.add(uid)
+            uids.append(uid)
+
+    jobsByUid = dbHandlers.getPreviewJobsByUids(uids)
+    statuses = {}
+
+    for uid in uids:
+        record = dbHandlers.getFile(uid)
+        if record is None or record.get("FilePath") == "Trash/":
+            statuses[uid] = {
+                "uid": uid,
+                "status": "unavailable",
+                "thumbnailUrl": None,
+                "error": None,
+            }
+            continue
+        statuses[uid] = _buildPreviewStatusPayload(
+            record,
+            jobsByUid.get(uid),
+            autoEnqueue=True,
+        )
+
+    return jsonify({
+        "statuses": statuses,
+        "queue": previewWorker.get_queue_overview(),
+    }), 200
+
+
+@app.get("/api/previews/queue")
+def previewQueueInfo():
+    return jsonify(previewWorker.get_queue_overview()), 200
+
+
 @app.get("/api/files/<uniqueID>/text")
 def readText(uniqueID):
     file = dbHandlers.getFile(uniqueID)
@@ -1725,6 +1994,8 @@ def permanentlyDelete(uniqueID):
         return jsonify({
             "error": "Could not update database"
         }), 500
+
+    previewHandlers.deleteThumbnail(uniqueID)
 
     return jsonify({
         "status": "deleted",

@@ -12,6 +12,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CHUNK_UPLOAD_SIZE=4194304 \
     MAX_UPLOAD_SIZE=21474836480 \
     UPLOAD_SESSION_TTL_SECONDS=86400 \
+    PREVIEW_MAX_DIMENSION=360 \
+    PREVIEW_JPEG_QUALITY=82 \
+    PREVIEW_WORKER_CONCURRENCY=2 \
+    PREVIEW_MAX_CONCURRENT_VIDEOS=1 \
+    PREVIEW_BULK_THRESHOLD=50 \
+    PREVIEW_MAX_RETRIES=3 \
+    PREVIEW_CPU_LOAD_LIMIT=0.85 \
     GUNICORN_WORKERS=2 \
     GUNICORN_THREADS=8 \
     GUNICORN_TIMEOUT=600
@@ -19,7 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates sqlite3 && \
+    apt-get install -y --no-install-recommends curl ca-certificates sqlite3 ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt

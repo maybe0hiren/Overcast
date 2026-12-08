@@ -1,3 +1,5 @@
+import 'package:mime/mime.dart';
+
 class OvercastFile {
   final String id;
   final String name;
@@ -8,6 +10,9 @@ class OvercastFile {
   final String? createdAt;
   final String? link;
   final String? sha256;
+  final String? mimeType;
+  final String? previewStatus;
+  final String? thumbnailUrl;
 
   const OvercastFile({
     required this.id,
@@ -19,30 +24,80 @@ class OvercastFile {
     this.createdAt,
     this.link,
     this.sha256,
+    this.mimeType,
+    this.previewStatus,
+    this.thumbnailUrl,
   });
 
   String get extension => format.toLowerCase().replaceFirst('.', '');
 
-  bool get isImage => const {
-        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'
-      }.contains(extension);
+  /// Resolved MIME type using backend metadata first, falling back to `mime` package lookup.
+  String get resolvedMimeType {
+    final backendMime = (mimeType ?? '').trim().toLowerCase();
+    if (backendMime.isNotEmpty && backendMime != 'application/octet-stream') {
+      return backendMime;
+    }
+    final guessed = (lookupMimeType(name) ?? '').toLowerCase();
+    if (guessed.isNotEmpty) return guessed;
+    return backendMime.isNotEmpty ? backendMime : 'application/octet-stream';
+  }
 
-  bool get isVideo => const {
-        'mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v',
-        'mpeg', 'mpg', '3gp'
-      }.contains(extension);
+  DateTime? get modifiedDateTime {
+    final raw = (lastEdited != null && lastEdited!.isNotEmpty)
+        ? lastEdited
+        : createdAt;
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw);
+  }
 
-  bool get isAudio => const {
-        'mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus'
-      }.contains(extension);
+  bool get isImage {
+    final m = resolvedMimeType;
+    if (m.startsWith('image/')) return true;
+    return const {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'tif', 'tiff'}
+        .contains(extension);
+  }
 
-  bool get isText => const {
-        'txt', 'md', 'json', 'xml', 'csv', 'log', 'py', 'js', 'ts',
-        'jsx', 'tsx', 'html', 'css', 'scss', 'c', 'cpp', 'h', 'hpp',
-        'java', 'kt', 'rs', 'go', 'php', 'rb', 'sh', 'yml', 'yaml'
-      }.contains(extension);
+  bool get isVideo {
+    final m = resolvedMimeType;
+    if (m.startsWith('video/')) return true;
+    return const {
+      'mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v',
+      'mpeg', 'mpg', '3gp',
+    }.contains(extension);
+  }
 
-  bool get isPdf => extension == 'pdf';
+  bool get isAudio {
+    final m = resolvedMimeType;
+    if (m.startsWith('audio/')) return true;
+    return const {'mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus'}
+        .contains(extension);
+  }
+
+  bool get isPdf {
+    final m = resolvedMimeType;
+    return m == 'application/pdf' || extension == 'pdf';
+  }
+
+  bool get isText {
+    final m = resolvedMimeType;
+    if (m.startsWith('text/') ||
+        m == 'application/json' ||
+        m == 'application/xml' ||
+        m == 'application/javascript' ||
+        m == 'application/x-yaml') {
+      return true;
+    }
+    return const {
+      'txt', 'md', 'json', 'xml', 'csv', 'log', 'py', 'js', 'ts',
+      'jsx', 'tsx', 'html', 'css', 'scss', 'c', 'cpp', 'h', 'hpp',
+      'java', 'kt', 'rs', 'go', 'php', 'rb', 'sh', 'yml', 'yaml',
+    }.contains(extension);
+  }
+
+  /// True for image (non-SVG) and video files that support server-generated JPEG thumbnails.
+  bool get supportsThumbnail =>
+      (isImage && extension != 'svg' && resolvedMimeType != 'image/svg+xml') ||
+      isVideo;
 
   factory OvercastFile.fromJson(Map<String, dynamic> json) {
     return OvercastFile(
@@ -55,6 +110,75 @@ class OvercastFile {
       createdAt: json['CreatedAt']?.toString(),
       link: json['Link']?.toString(),
       sha256: json['SHA256']?.toString(),
+      mimeType: json['MimeType']?.toString(),
+      previewStatus: json['PreviewStatus']?.toString(),
+      thumbnailUrl: json['ThumbnailUrl']?.toString(),
+    );
+  }
+}
+
+class PreviewStatusInfo {
+  final String uid;
+  final String status; // pending, processing, ready, failed, unavailable
+  final String? thumbnailUrl;
+  final String version;
+  final int retryCount;
+  final String? error;
+
+  const PreviewStatusInfo({
+    required this.uid,
+    required this.status,
+    this.thumbnailUrl,
+    this.version = '',
+    this.retryCount = 0,
+    this.error,
+  });
+
+  bool get isReady => status == 'ready';
+  bool get isPendingOrProcessing =>
+      status == 'pending' || status == 'processing';
+  bool get isFailed => status == 'failed';
+
+  factory PreviewStatusInfo.fromJson(Map<String, dynamic> json) {
+    return PreviewStatusInfo(
+      uid: '${json['uid'] ?? ''}',
+      status: '${json['status'] ?? 'unavailable'}',
+      thumbnailUrl: json['thumbnailUrl']?.toString(),
+      version: '${json['version'] ?? ''}',
+      retryCount: (json['retryCount'] as num?)?.toInt() ?? 0,
+      error: json['error']?.toString(),
+    );
+  }
+}
+
+class BatchPreviewStatusResponse {
+  final Map<String, PreviewStatusInfo> statuses;
+  final int pendingCount;
+  final int runningCount;
+  final bool bulkMode;
+
+  const BatchPreviewStatusResponse({
+    required this.statuses,
+    required this.pendingCount,
+    required this.runningCount,
+    required this.bulkMode,
+  });
+
+  factory BatchPreviewStatusResponse.fromJson(Map<String, dynamic> json) {
+    final rawStatuses = json['statuses'] as Map? ?? const {};
+    final parsed = <String, PreviewStatusInfo>{};
+    rawStatuses.forEach((key, value) {
+      if (value is Map) {
+        parsed['$key'] =
+            PreviewStatusInfo.fromJson(Map<String, dynamic>.from(value));
+      }
+    });
+    final queue = json['queue'] as Map? ?? const {};
+    return BatchPreviewStatusResponse(
+      statuses: parsed,
+      pendingCount: (queue['pending'] as num?)?.toInt() ?? 0,
+      runningCount: (queue['running'] as num?)?.toInt() ?? 0,
+      bulkMode: queue['bulkMode'] == true,
     );
   }
 }
@@ -64,7 +188,8 @@ class StorageInfo {
   final int used;
   final int free;
 
-  const StorageInfo({required this.total, required this.used, required this.free});
+  const StorageInfo(
+      {required this.total, required this.used, required this.free});
 
   double get fraction => total <= 0 ? 0 : used / total;
 
@@ -89,6 +214,9 @@ class TrashEntry extends OvercastFile {
     super.createdAt,
     super.link,
     super.sha256,
+    super.mimeType,
+    super.previewStatus,
+    super.thumbnailUrl,
     required this.lastLocation,
     required this.trashedDate,
   });
@@ -103,6 +231,9 @@ class TrashEntry extends OvercastFile {
         createdAt: json['CreatedAt']?.toString(),
         link: json['Link']?.toString(),
         sha256: json['SHA256']?.toString(),
+        mimeType: json['MimeType']?.toString(),
+        previewStatus: json['PreviewStatus']?.toString(),
+        thumbnailUrl: json['ThumbnailUrl']?.toString(),
         lastLocation: '${json['LastLoc'] ?? 'home/'}',
         trashedDate: '${json['TrashedDate'] ?? ''}',
       );
@@ -206,10 +337,9 @@ class BulkDeleteResult {
   });
 
   factory BulkDeleteResult.fromJson(Map<String, dynamic> json) {
-    final succ = (json['succeeded'] as List?)
-            ?.map((e) => '$e')
-            .toList() ??
-        const <String>[];
+    final succ =
+        (json['succeeded'] as List?)?.map((e) => '$e').toList() ??
+            const <String>[];
     final fail = (json['failed'] as List?)
             ?.map((e) => Map<String, dynamic>.from(e as Map))
             .toList() ??

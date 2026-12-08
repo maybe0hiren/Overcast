@@ -12,8 +12,11 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import 'api.dart';
+import 'browser_preferences.dart';
 import 'desktop_video_player.dart';
+import 'endpoint_history.dart';
 import 'models.dart';
+import 'thumbnail_manager.dart';
 import 'transfer_manager.dart';
 
 const bg = Color(0xFF070B16);
@@ -75,8 +78,12 @@ class _OvercastHomeState extends State<OvercastHome>
     with WidgetsBindingObserver {
   late OvercastApi api;
   late TransferManager transferManager;
+  late ThumbnailManager thumbnailManager;
+  final EndpointHistoryManager endpointHistory = EndpointHistoryManager();
+  final BrowserPreferencesController browserPrefs =
+      BrowserPreferencesController();
   SharedPreferences? prefs;
-  String server = 'http://192.168.1.9';
+  String server = '';
   bool connected = false;
   bool loading = true;
   bool grid = true;
@@ -131,22 +138,37 @@ class _OvercastHomeState extends State<OvercastHome>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    api = OvercastApi(server);
+    api = OvercastApi('');
     transferManager = TransferManager(
       api: api,
       onUploadCompleted: () => refresh(silent: true),
       onNotify: (msg, {bool error = false}) => _snack(msg, error: error),
     );
+    thumbnailManager = ThumbnailManager(api: api);
     _boot();
   }
 
   Future<void> _boot() async {
     prefs = await SharedPreferences.getInstance();
-    server = prefs?.getString('server') ?? server;
     grid = prefs?.getBool('grid') ?? true;
-    api = OvercastApi(server);
-    transferManager.updateApi(api);
-    await refresh();
+    await endpointHistory.load(prefs);
+    await browserPrefs.load(prefs);
+
+    server = endpointHistory.lastConnected;
+    if (server.isNotEmpty) {
+      api = OvercastApi(server);
+      transferManager.updateApi(api);
+      thumbnailManager.updateApi(api);
+      await refresh();
+    } else {
+      if (mounted) {
+        setState(() {
+          connected = false;
+          loading = false;
+        });
+      }
+    }
+
     heartbeat = Timer.periodic(
       const Duration(seconds: 15),
       (_) => _checkConnection(),
@@ -164,8 +186,12 @@ class _OvercastHomeState extends State<OvercastHome>
   }
 
   Future<void> _checkConnection() async {
+    if (server.isEmpty) return;
     try {
       final ok = await api.isHealthy();
+      if (ok) {
+        await endpointHistory.recordSuccessfulConnection(server);
+      }
       if (mounted && ok != connected) setState(() => connected = ok);
     } catch (_) {
       if (mounted && connected) setState(() => connected = false);
@@ -177,6 +203,9 @@ class _OvercastHomeState extends State<OvercastHome>
     WidgetsBinding.instance.removeObserver(this);
     heartbeat?.cancel();
     transferManager.dispose();
+    thumbnailManager.dispose();
+    endpointHistory.dispose();
+    browserPrefs.dispose();
     search.dispose();
     _keyboardFocusNode.dispose();
     super.dispose();
@@ -184,11 +213,22 @@ class _OvercastHomeState extends State<OvercastHome>
 
   Future<void> refresh({bool silent = false}) async {
     if (!mounted) return;
+    if (server.isEmpty) {
+      setState(() {
+        connected = false;
+        loading = false;
+      });
+      return;
+    }
     if (!silent) {
       setState(() => loading = true);
     }
     try {
       final ok = await api.isHealthy();
+      if (ok) {
+        final saved = await endpointHistory.recordSuccessfulConnection(server);
+        if (saved != null) server = saved;
+      }
       if (section == 'Trash') {
         trash = await api.trashList();
         items = [];
@@ -206,6 +246,9 @@ class _OvercastHomeState extends State<OvercastHome>
         loading = false;
         _pruneInvalidSelections();
       });
+      if (section != 'Trash') {
+        thumbnailManager.trackVisibleFiles(filtered);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -216,6 +259,25 @@ class _OvercastHomeState extends State<OvercastHome>
         _snack(api.errorMessage(e), error: true);
       }
     }
+  }
+
+  Future<bool> _switchAndConnectEndpoint(String rawUrl) async {
+    final normalized = EndpointHistoryManager.normalizeUrl(rawUrl);
+    if (normalized == null) return false;
+    final probeApi = OvercastApi(normalized);
+    final ok = await probeApi.isHealthy();
+    if (!ok) return false;
+
+    final saved = await endpointHistory.recordSuccessfulConnection(normalized);
+    server = saved ?? normalized;
+    api = probeApi;
+    transferManager.updateApi(api);
+    thumbnailManager.updateApi(api);
+    path = 'home/';
+    section = 'Home';
+    _clearSelection();
+    await refresh();
+    return connected;
   }
 
   void _pruneInvalidSelections() {
@@ -230,9 +292,7 @@ class _OvercastHomeState extends State<OvercastHome>
   bool _isFolderMarker(OvercastFile f) => f.name == folderMarkerName;
 
   List<OvercastFile> get filtered {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return items;
-    return items.where((f) => f.name.toLowerCase().contains(q)).toList();
+    return browserPrefs.applyToFiles(items, query: query);
   }
 
   List<String> get childFolders {
@@ -250,9 +310,11 @@ class _OvercastHomeState extends State<OvercastHome>
         }
       }
     }
-    final list = result.toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    return list;
+    return browserPrefs.sortFolders(
+      result.toList(),
+      currentPath: path,
+      allFiles: allFiles,
+    );
   }
 
   List<String> _currentOrderedKeys() {
@@ -466,7 +528,8 @@ class _OvercastHomeState extends State<OvercastHome>
   }
 
   List<OvercastFile> get _selectedFiles {
-    final mapById = {for (final f in items) f.id: f};
+    // Only operate on currently visible (filtered) files; never touch hidden filtered-out items
+    final mapById = {for (final f in filtered) f.id: f};
     final result = <OvercastFile>[];
     for (final key in _selectedKeys) {
       if (key.startsWith('file:')) {
@@ -637,40 +700,249 @@ class _OvercastHomeState extends State<OvercastHome>
 
   Future<void> _settings() async {
     final controller = TextEditingController(text: server);
-    final result = await showDialog<String>(
+    bool testing = false;
+    String? statusMsg;
+    bool statusIsError = false;
+
+    await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Overcast connection'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Server URL',
-            hintText: 'http://192.168.1.9:8000',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          Future<void> tryConnect(String candidateRaw) async {
+            final normalized =
+                EndpointHistoryManager.normalizeUrl(candidateRaw);
+            if (normalized == null) {
+              setDialogState(() {
+                statusMsg =
+                    'Enter a valid server URL (e.g. http://192.168.1.x:8000)';
+                statusIsError = true;
+              });
+              return;
+            }
+            setDialogState(() {
+              testing = true;
+              statusMsg = 'Connecting to $normalized...';
+              statusIsError = false;
+            });
+            try {
+              final ok = await _switchAndConnectEndpoint(normalized);
+              if (ok) {
+                if (dialogContext.mounted) Navigator.pop(dialogContext);
+                if (mounted) _snack('Connected to $normalized');
+              } else {
+                setDialogState(() {
+                  testing = false;
+                  statusMsg =
+                      'Server at $normalized responded but reported degraded health.';
+                  statusIsError = true;
+                });
+              }
+            } catch (e) {
+              setDialogState(() {
+                testing = false;
+                statusMsg =
+                    'Could not connect to $normalized: ${api.errorMessage(e)}';
+                statusIsError = true;
+              });
+            }
+          }
+
+          final savedEndpoints = endpointHistory.endpoints;
+
+          return AlertDialog(
+            backgroundColor: panel,
+            title: const Row(
+              children: [
+                Icon(Icons.dns_rounded, color: accent),
+                SizedBox(width: 10),
+                Text('Overcast Connection'),
+              ],
+            ),
+            content: SizedBox(
+              width: 480,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: controller,
+                      autofocus: server.isEmpty,
+                      enabled: !testing,
+                      onSubmitted: (v) => tryConnect(v),
+                      decoration: const InputDecoration(
+                        labelText: 'Backend Server URL',
+                        hintText: 'http://192.168.1.x:8000',
+                        prefixIcon: Icon(Icons.link_rounded),
+                      ),
+                    ),
+                    if (statusMsg != null) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          if (testing)
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          else
+                            Icon(
+                              statusIsError
+                                  ? Icons.error_outline_rounded
+                                  : Icons.check_circle_outline_rounded,
+                              size: 16,
+                              color: statusIsError ? red : green,
+                            ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              statusMsg!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: statusIsError
+                                    ? red
+                                    : (testing ? Colors.white70 : green),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 18),
+                    const Text(
+                      'SAVED ENDPOINTS',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.2,
+                        color: Colors.white54,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    if (savedEndpoints.isEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: panel2,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: border),
+                        ),
+                        child: const Text(
+                          'No previously connected endpoints yet. Enter your backend URL above and connect.',
+                          style: TextStyle(fontSize: 12, color: Colors.white54),
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 220),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: savedEndpoints.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 6),
+                          itemBuilder: (_, idx) {
+                            final ep = savedEndpoints[idx];
+                            final isCurrent = ep == server && connected;
+                            return Container(
+                              decoration: BoxDecoration(
+                                color: isCurrent ? selectedPanel : panel2,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: isCurrent
+                                      ? accent.withValues(alpha: 0.7)
+                                      : border,
+                                ),
+                              ),
+                              child: ListTile(
+                                dense: true,
+                                leading: Icon(
+                                  isCurrent
+                                      ? Icons.cloud_done_rounded
+                                      : Icons.history_rounded,
+                                  size: 19,
+                                  color: isCurrent ? green : Colors.white54,
+                                ),
+                                title: Text(
+                                  ep,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                subtitle: isCurrent
+                                    ? const Text(
+                                        'Connected',
+                                        style: TextStyle(
+                                            fontSize: 11, color: green),
+                                      )
+                                    : null,
+                                onTap: testing
+                                    ? null
+                                    : () {
+                                        controller.text = ep;
+                                        tryConnect(ep);
+                                      },
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!isCurrent)
+                                      TextButton(
+                                        onPressed: testing
+                                            ? null
+                                            : () {
+                                                controller.text = ep;
+                                                tryConnect(ep);
+                                              },
+                                        child: const Text('Connect'),
+                                      ),
+                                    IconButton(
+                                      tooltip: 'Remove endpoint',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: testing
+                                          ? null
+                                          : () async {
+                                              await endpointHistory
+                                                  .removeEndpoint(ep);
+                                              setDialogState(() {});
+                                            },
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                        color: Colors.white54,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed:
+                    testing ? null : () => Navigator.pop(dialogContext),
+                child: const Text('Close'),
+              ),
+              FilledButton.icon(
+                onPressed: testing ? null : () => tryConnect(controller.text),
+                icon: const Icon(Icons.bolt_rounded, size: 18),
+                label: Text(testing ? 'Connecting...' : 'Connect'),
+              ),
+            ],
+          );
+        },
       ),
     );
     controller.dispose();
-    if (result == null || result.isEmpty) return;
-    server = result.replaceFirst(RegExp(r'/*$'), '');
-    await prefs?.setString('server', server);
-    api = OvercastApi(server);
-    transferManager.updateApi(api);
-    path = 'home/';
-    section = 'Home';
-    _clearSelection();
-    await refresh();
   }
 
   Future<void> _pickUploads() async {
@@ -1609,7 +1881,15 @@ class _OvercastHomeState extends State<OvercastHome>
         Expanded(
           child: TextField(
             controller: search,
-            onChanged: (v) => setState(() => query = v),
+            onChanged: (v) {
+              setState(() {
+                query = v;
+                _pruneInvalidSelections();
+              });
+              if (section != 'Trash') {
+                thumbnailManager.trackVisibleFiles(filtered);
+              }
+            },
             decoration: InputDecoration(
               hintText: 'Search your Overcast',
               prefixIcon: const Icon(Icons.search_rounded),
@@ -1619,7 +1899,13 @@ class _OvercastHomeState extends State<OvercastHome>
                       icon: const Icon(Icons.close),
                       onPressed: () {
                         search.clear();
-                        setState(() => query = '');
+                        setState(() {
+                          query = '';
+                          _pruneInvalidSelections();
+                        });
+                        if (section != 'Trash') {
+                          thumbnailManager.trackVisibleFiles(filtered);
+                        }
                       },
                     ),
             ),
@@ -1844,17 +2130,42 @@ class _OvercastHomeState extends State<OvercastHome>
           ),
         ),
       ]),
-      const SizedBox(height: 14),
+      const SizedBox(height: 10),
+      _filterAndSortBar(),
+      const SizedBox(height: 10),
       Row(children: [
         Text(
           '$totalCount item${totalCount == 1 ? '' : 's'}',
           style: const TextStyle(color: Colors.white54),
         ),
+        if (browserPrefs.categoryFilter != FileTypeCategory.all) ...[
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: accent.withValues(alpha: 0.45)),
+            ),
+            child: Text(
+              browserPrefs.categoryFilter.label,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: accent,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(width: 12),
         if (!_isMobilePlatform && totalCount > 0)
-          const Text(
-            'Tip: Ctrl+Click, Shift+Click, or drag to select multiple',
-            style: TextStyle(fontSize: 11, color: Colors.white30),
+          const Flexible(
+            child: Text(
+              'Tip: Ctrl+Click, Shift+Click, or drag to select multiple',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: Colors.white30),
+            ),
           ),
         const Spacer(),
         if (totalCount > 0)
@@ -1902,6 +2213,146 @@ class _OvercastHomeState extends State<OvercastHome>
       const SizedBox(height: 8),
       Expanded(child: _itemsView(files, folders)),
     ]);
+  }
+
+  Widget _filterAndSortBar() {
+    final activeCategory = browserPrefs.categoryFilter;
+    final activeField = browserPrefs.sortField;
+    final ascending = browserPrefs.sortDirection == SortDirection.ascending;
+
+    return Row(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final category in FileTypeCategory.values) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(
+                        category.label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: activeCategory == category
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
+                      selected: activeCategory == category,
+                      selectedColor: accent.withValues(alpha: 0.24),
+                      backgroundColor: panel,
+                      side: BorderSide(
+                        color: activeCategory == category ? accent : border,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      showCheckmark: false,
+                      onSelected: (_) {
+                        browserPrefs.setCategoryFilter(category);
+                        setState(() {
+                          _pruneInvalidSelections();
+                        });
+                        thumbnailManager.trackVisibleFiles(filtered);
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        PopupMenuButton<String>(
+          tooltip: 'Sort files',
+          onSelected: (value) async {
+            if (value == 'name_asc') {
+              await browserPrefs.setSort(
+                FileSortField.name,
+                SortDirection.ascending,
+              );
+            } else if (value == 'name_desc') {
+              await browserPrefs.setSort(
+                FileSortField.name,
+                SortDirection.descending,
+              );
+            } else if (value == 'date_desc') {
+              await browserPrefs.setSort(
+                FileSortField.dateModified,
+                SortDirection.descending,
+              );
+            } else if (value == 'date_asc') {
+              await browserPrefs.setSort(
+                FileSortField.dateModified,
+                SortDirection.ascending,
+              );
+            }
+            if (mounted) setState(() {});
+          },
+          itemBuilder: (_) => [
+            CheckedPopupMenuItem(
+              value: 'name_asc',
+              checked: activeField == FileSortField.name && ascending,
+              child: const Text('File Name (A → Z)'),
+            ),
+            CheckedPopupMenuItem(
+              value: 'name_desc',
+              checked: activeField == FileSortField.name && !ascending,
+              child: const Text('File Name (Z → A)'),
+            ),
+            const PopupMenuDivider(),
+            CheckedPopupMenuItem(
+              value: 'date_desc',
+              checked: activeField == FileSortField.dateModified && !ascending,
+              child: const Text('Date Modified (Newest first)'),
+            ),
+            CheckedPopupMenuItem(
+              value: 'date_asc',
+              checked: activeField == FileSortField.dateModified && ascending,
+              child: const Text('Date Modified (Oldest first)'),
+            ),
+          ],
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: panel,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.sort_rounded, size: 16, color: accent),
+                const SizedBox(width: 6),
+                Text(
+                  activeField.shortLabel,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          tooltip: ascending ? 'Ascending (click to reverse)' : 'Descending (click to reverse)',
+          onPressed: () async {
+            await browserPrefs.toggleDirection();
+            if (mounted) setState(() {});
+          },
+          icon: Icon(
+            ascending
+                ? Icons.arrow_upward_rounded
+                : Icons.arrow_downward_rounded,
+            size: 18,
+            color: accent,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _breadcrumbs() {
@@ -2176,7 +2627,12 @@ class _OvercastHomeState extends State<OvercastHome>
                   ),
                 ],
               ),
-              Expanded(child: Center(child: _fileIcon(f, 50))),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Center(child: _fileVisual(f, isGrid: true)),
+                ),
+              ),
               Text(
                 f.name,
                 maxLines: 1,
@@ -2222,7 +2678,7 @@ class _OvercastHomeState extends State<OvercastHome>
             children: [
               _selectionIndicator(itemKey, isSelected),
               const SizedBox(width: 8),
-              _fileIcon(f, 30),
+              _fileVisual(f, isGrid: false),
             ],
           ),
           title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -2268,6 +2724,89 @@ class _OvercastHomeState extends State<OvercastHome>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _fileVisual(OvercastFile f, {required bool isGrid}) {
+    if (!f.supportsThumbnail) {
+      return _fileIcon(f, isGrid ? 50 : 30);
+    }
+
+    return ListenableBuilder(
+      listenable: thumbnailManager,
+      builder: (_, __) {
+        final bytes = thumbnailManager.cachedBytesFor(f);
+        final status = thumbnailManager.statusFor(f.id);
+        final isGenerating = status?.isPendingOrProcessing ?? false;
+
+        if (bytes != null) {
+          final radius = BorderRadius.circular(isGrid ? 12 : 8);
+          return SizedBox(
+            width: isGrid ? double.infinity : 44,
+            height: isGrid ? double.infinity : 44,
+            child: ClipRRect(
+              borderRadius: radius,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Image.memory(
+                    bytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, __, ___) =>
+                        Center(child: _fileIcon(f, isGrid ? 46 : 26)),
+                  ),
+                  if (f.isVideo)
+                    Positioned(
+                      right: isGrid ? 6 : 3,
+                      bottom: isGrid ? 6 : 3,
+                      child: Container(
+                        padding: EdgeInsets.all(isGrid ? 4 : 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.68),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Icon(
+                          Icons.play_arrow_rounded,
+                          size: isGrid ? 16 : 12,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        // Placeholder while thumbnail is pending/processing or failed
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            _fileIcon(f, isGrid ? 46 : 26),
+            if (isGenerating)
+              Positioned(
+                right: 2,
+                bottom: 2,
+                child: Container(
+                  width: isGrid ? 16 : 12,
+                  height: isGrid ? 16 : 12,
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: panel,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: border),
+                  ),
+                  child: const CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: accent,
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -2750,7 +3289,11 @@ class _OvercastHomeState extends State<OvercastHome>
         ),
       );
 
-  Widget _offline() => Center(
+  Widget _offline() {
+    final history = endpointHistory.endpoints;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -2760,21 +3303,81 @@ class _OvercastHomeState extends State<OvercastHome>
               color: Colors.white12,
             ),
             const SizedBox(height: 18),
-            const Text(
-              'Not connected to Overcast',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+            Text(
+              server.isEmpty
+                  ? 'Connect to an Overcast Server'
+                  : 'Not connected to Overcast',
+              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 7),
-            Text(server, style: const TextStyle(color: Colors.white38)),
-            const SizedBox(height: 20),
-            OutlinedButton.icon(
-              onPressed: refresh,
-              icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Try again'),
+            Text(
+              server.isEmpty
+                  ? 'Add your Debian homelab backend URL to begin.'
+                  : server,
+              style: const TextStyle(color: Colors.white38),
             ),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              alignment: WrapAlignment.center,
+              children: [
+                if (server.isNotEmpty)
+                  OutlinedButton.icon(
+                    onPressed: refresh,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Try again'),
+                  ),
+                FilledButton.icon(
+                  onPressed: _settings,
+                  icon: const Icon(Icons.dns_rounded),
+                  label: Text(
+                    server.isEmpty ? 'Connect Server' : 'Manage Endpoints',
+                  ),
+                ),
+              ],
+            ),
+            if (history.isNotEmpty) ...[
+              const SizedBox(height: 22),
+              const Text(
+                'RECENT ENDPOINTS',
+                style: TextStyle(
+                  fontSize: 11,
+                  letterSpacing: 1.2,
+                  color: Colors.white38,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  for (final ep in history.take(5))
+                    ActionChip(
+                      avatar: const Icon(Icons.history_rounded, size: 16),
+                      label: Text(ep, style: const TextStyle(fontSize: 12)),
+                      onPressed: () async {
+                        try {
+                          final ok = await _switchAndConnectEndpoint(ep);
+                          if (!ok && mounted) {
+                            _snack('Could not connect to $ep', error: true);
+                          }
+                        } catch (e) {
+                          if (mounted) {
+                            _snack(api.errorMessage(e), error: true);
+                          }
+                        }
+                      },
+                    ),
+                ],
+              ),
+            ],
           ],
         ),
-      );
+      ),
+    );
+  }
 
   String _bytes(int n) {
     if (n < 1024) return '$n B';

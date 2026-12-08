@@ -339,9 +339,67 @@ class OvercastApi {
 
   String previewUrl(String id) =>
       '${dio.options.baseUrl}/api/files/$id/preview';
+  String thumbnailUrl(String id, {String? version}) {
+    final base = '${dio.options.baseUrl}/api/files/$id/thumbnail';
+    if (version != null && version.isNotEmpty) {
+      return '$base?v=${Uri.encodeQueryComponent(version)}';
+    }
+    return base;
+  }
+
   String streamUrl(String id) => '${dio.options.baseUrl}/api/files/$id/stream';
   String downloadUrl(String id) =>
       '${dio.options.baseUrl}/api/files/$id/download';
+
+  Future<BatchPreviewStatusResponse> fetchBatchPreviewStatus(
+    List<String> fileIds,
+  ) async {
+    final response = await dio.post(
+      '/api/previews/status',
+      data: {'fileIds': fileIds},
+    );
+    return BatchPreviewStatusResponse.fromJson(
+      Map<String, dynamic>.from(_json(response) as Map),
+    );
+  }
+
+  Future<void> retryThumbnail(String id) async {
+    await dio.post('/api/files/$id/thumbnail/retry');
+  }
+
+  /// Fetches compressed thumbnail bytes with optional ETag validation.
+  /// Returns `(bytes, etag, statusCode)` where `bytes` is null on 304/202.
+  Future<({Uint8List? bytes, String? etag, int statusCode})>
+      fetchThumbnailBytes(
+    String id, {
+    String? version,
+    String? etag,
+  }) async {
+    final path = version != null && version.isNotEmpty
+        ? '/api/files/$id/thumbnail?v=${Uri.encodeQueryComponent(version)}'
+        : '/api/files/$id/thumbnail';
+    final response = await dio.get<List<int>>(
+      path,
+      options: Options(
+        responseType: ResponseType.bytes,
+        headers: {
+          if (etag != null && etag.isNotEmpty) 'If-None-Match': etag,
+        },
+        validateStatus: (code) =>
+            code != null && (code == 200 || code == 202 || code == 304),
+      ),
+    );
+    final code = response.statusCode ?? 500;
+    final newEtag = response.headers.value('etag') ?? etag;
+    if (code == 200 && response.data != null && response.data!.isNotEmpty) {
+      return (
+        bytes: Uint8List.fromList(response.data!),
+        etag: newEtag,
+        statusCode: 200,
+      );
+    }
+    return (bytes: null, etag: newEtag, statusCode: code);
+  }
 
   Future<String> readText(String id) async {
     final response = await dio.get('/api/files/$id/text');

@@ -106,6 +106,17 @@ Default chunk size: **4 MiB** (`4,194,304` bytes), configurable via `CHUNK_UPLOA
 | `POST` | `/api/files/bulk-download` | Packages multiple selected `fileIds` and/or `folderPaths` into a disk-backed temporary ZIP archive (with ZipSlip path sanitization and collision deduplication) without loading files into RAM, streams the ZIP with `Content-Length`, and deletes the temp ZIP immediately upon completion or cancellation. |
 | `POST` | `/api/files/bulk-delete` | Bulk-deletes multiple `fileIds` and/or `folderPaths` (moves to Trash by default, or permanently deletes from Trash when `permanent: true`). Returns `deletedCount`, `succeeded`, and `failed`. |
 
+### Image & Video Previews (Persistent Background Queue)
+Thumbnails are stored separately in `PREVIEW_STORAGE` (`./data/preview`) as compressed JPEGs keyed by `<UniqueID>.jpg`, generated asynchronously by `PreviewWorkerManager` backed by the SQLite `PreviewJobs` table.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/files/<UniqueID>/thumbnail` | Serves compressed JPEG thumbnail with `ETag` and `Cache-Control: public, max-age=604800` (supports `If-None-Match` -> `304`). Returns `202 Accepted` while `pending`/`processing`, or `404` if `unavailable`. |
+| `GET` | `/api/files/<UniqueID>/preview-status` | Returns thumbnail generation state (`pending`, `processing`, `ready`, `failed`, `unavailable`), `version`, `thumbnailUrl`, `retryCount`, and `error`. |
+| `POST` / `GET` | `/api/previews/status` | Batch status query (`{"fileIds": [...]}` or `?ids=a,b`) for up to 500 files; lazily queues missing thumbnails for existing media files without blocking. Also returns queue metrics (`pending`, `running`, `bulkMode`). |
+| `POST` | `/api/files/<UniqueID>/thumbnail/retry` | Re-queues a failed thumbnail generation job. |
+| `GET` | `/api/previews/queue` | Returns live persistent preview queue statistics and throttling state. |
+
 ### Trash Management
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |

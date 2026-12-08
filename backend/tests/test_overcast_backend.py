@@ -3,12 +3,15 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from PIL import Image
 
 # Set isolated test directories before importing backend modules
 TEST_ROOT = Path(tempfile.mkdtemp(prefix="overcast_test_"))
@@ -18,6 +21,8 @@ os.environ["TEMP_STORAGE"] = str(TEST_ROOT / "temp")
 os.environ["DATABASE_PATH"] = str(TEST_ROOT / "database" / "database.db")
 os.environ["CHUNK_UPLOAD_SIZE"] = str(256 * 1024)  # 256 KiB default for fast tests
 os.environ["MIN_CHUNK_UPLOAD_SIZE"] = str(64 * 1024)  # 64 KiB min
+os.environ["PREVIEW_WORKER_AUTOSTART"] = "0"  # Control background worker deterministically in unit tests
+os.environ["PREVIEW_BULK_THRESHOLD"] = "50"
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -25,6 +30,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main as overcast_main
 import database.dbHandlers as dbHandlers
+import functions.previewHandlers as previewHandlers
 
 
 class OvercastBackendTestSuite(unittest.TestCase):
@@ -40,14 +46,18 @@ class OvercastBackendTestSuite(unittest.TestCase):
     def setUp(self):
         # Reset tables and storage between tests
         conn = dbHandlers.getConnection()
+        conn.execute("DELETE FROM PreviewJobs")
         conn.execute("DELETE FROM UploadChunks")
         conn.execute("DELETE FROM UploadSessions")
         conn.execute("DELETE FROM Trash")
         conn.execute("DELETE FROM Files")
         conn.close()
 
+        overcast_main.previewWorker._recent_uploads.clear()
+
         for folder in [
             overcast_main.STORAGE,
+            overcast_main.PREVIEW_STORAGE,
             overcast_main.TEMP_STORAGE,
             overcast_main.CHUNK_TEMP_STORAGE,
             overcast_main.ZIP_TEMP_STORAGE,
@@ -437,6 +447,240 @@ class OvercastBackendTestSuite(unittest.TestCase):
         overcast_main.cleanupAbandonedTempFiles()
         self.assertFalse(session_dir.exists())
         self.assertIsNone(dbHandlers.getUploadSession(upload_id))
+
+    def _make_sample_png(self, width=800, height=500, color=(40, 120, 220)) -> bytes:
+        buf = io.BytesIO()
+        img = Image.new("RGB", (width, height), color)
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_09_image_thumbnail_generation_non_blocking_and_caching(self):
+        png_bytes = self._make_sample_png(800, 400, (12, 180, 140))
+        original_sha = hashlib.sha256(png_bytes).hexdigest()
+
+        # Upload returns immediately while thumbnail is queued (pending)
+        up = self.client.post(
+            "/api/files/upload",
+            data={"path": "home/photos/", "file": (io.BytesIO(png_bytes), "sunset.png")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(up.status_code, 201)
+        meta = up.get_json()
+        uid = meta["UniqueID"]
+        self.assertEqual(meta["PreviewStatus"], "pending")
+        self.assertEqual(meta["MimeType"], "image/png")
+
+        # Thumbnail endpoint returns 202 while pending
+        pending_res = self.client.get(f"/api/files/{uid}/thumbnail")
+        self.assertEqual(pending_res.status_code, 202)
+        self.assertEqual(pending_res.get_json()["status"], "pending")
+
+        # Process one background job
+        self.assertTrue(overcast_main.previewWorker.process_one_job())
+
+        # Preview status should now be ready
+        st = self.client.get(f"/api/files/{uid}/preview-status")
+        self.assertEqual(st.status_code, 200)
+        st_data = st.get_json()
+        self.assertEqual(st_data["status"], "ready")
+        self.assertIn(f"/api/files/{uid}/thumbnail", st_data["thumbnailUrl"])
+
+        # Thumbnail response is valid resized JPEG with ETag & Cache-Control
+        thumb_res = self.client.get(f"/api/files/{uid}/thumbnail")
+        self.assertEqual(thumb_res.status_code, 200)
+        self.assertEqual(thumb_res.mimetype, "image/jpeg")
+        etag = thumb_res.headers.get("ETag")
+        self.assertTrue(etag)
+        self.assertIn("max-age=", thumb_res.headers.get("Cache-Control", ""))
+
+        with Image.open(io.BytesIO(thumb_res.data)) as thumb_img:
+            self.assertLessEqual(thumb_img.width, 360)
+            self.assertLessEqual(thumb_img.height, 360)
+            # Aspect ratio 2:1 preserved
+            self.assertAlmostEqual(thumb_img.width / thumb_img.height, 2.0, delta=0.1)
+        thumb_res.close()
+
+        # Conditional GET with ETag returns 304 Not Modified
+        cached_res = self.client.get(
+            f"/api/files/{uid}/thumbnail",
+            headers={"If-None-Match": etag},
+        )
+        self.assertEqual(cached_res.status_code, 304)
+
+        # Original file remains completely untouched
+        orig_res = self.client.get(f"/api/files/{uid}/download")
+        self.assertEqual(hashlib.sha256(orig_res.data).hexdigest(), original_sha)
+        orig_res.close()
+
+    def test_10_video_thumbnail_generation_via_ffmpeg(self):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg not installed on test host")
+
+        video_tmp = TEST_ROOT / "sample_clip.mp4"
+        proc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=15",
+                "-pix_fmt", "yuv420p",
+                str(video_tmp),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="ignore"))
+        video_bytes = video_tmp.read_bytes()
+        original_sha = hashlib.sha256(video_bytes).hexdigest()
+
+        up = self.client.post(
+            "/api/files/upload",
+            data={"path": "home/videos/", "file": (io.BytesIO(video_bytes), "clip.mp4")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(up.status_code, 201)
+        uid = up.get_json()["UniqueID"]
+        self.assertEqual(up.get_json()["PreviewStatus"], "pending")
+
+        self.assertTrue(overcast_main.previewWorker.process_one_job())
+
+        thumb_res = self.client.get(f"/api/files/{uid}/thumbnail")
+        self.assertEqual(thumb_res.status_code, 200)
+        self.assertEqual(thumb_res.mimetype, "image/jpeg")
+        with Image.open(io.BytesIO(thumb_res.data)) as img:
+            self.assertGreater(img.width, 0)
+            self.assertLessEqual(img.width, 360)
+        thumb_res.close()
+
+        # Verify original video untouched
+        dl = self.client.get(f"/api/files/{uid}/download")
+        self.assertEqual(hashlib.sha256(dl.data).hexdigest(), original_sha)
+        dl.close()
+
+    def test_11_bulk_55_media_uploads_queue_and_throttle(self):
+        # Upload 55 media files (> 50 threshold) without blocking uploads
+        uploaded_uids = []
+        base_png = self._make_sample_png(200, 150, (90, 60, 200))
+        for i in range(55):
+            r = self.client.post(
+                "/api/files/upload",
+                data={
+                    "path": "home/bulk/",
+                    "file": (io.BytesIO(base_png), f"img_{i:03d}.png"),
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r.status_code, 201)
+            uploaded_uids.append(r.get_json()["UniqueID"])
+
+        # All 55 files immediately available in listing
+        files_res = self.client.get("/api/files?path=home/bulk/")
+        self.assertEqual(len(files_res.get_json()), 55)
+
+        # Queue entered bulk mode (>50 threshold) and holds 55 persistent pending jobs
+        q_res = self.client.get("/api/previews/queue").get_json()
+        self.assertEqual(q_res["pending"], 55)
+        self.assertTrue(q_res["bulkMode"])
+        self.assertTrue(q_res["throttled"])
+
+        # Batch preview status endpoint returns status for all 55 items
+        batch = self.client.post(
+            "/api/previews/status",
+            json={"fileIds": uploaded_uids},
+        ).get_json()
+        self.assertEqual(len(batch["statuses"]), 55)
+        self.assertEqual(batch["statuses"][uploaded_uids[0]]["status"], "pending")
+
+        # Worker progressively generates thumbnails cleanly
+        for _ in range(5):
+            self.assertTrue(overcast_main.previewWorker.process_one_job())
+        q_after = self.client.get("/api/previews/queue").get_json()
+        self.assertEqual(q_after["completed"], 5)
+        self.assertEqual(q_after["pending"], 50)
+
+    def test_12_queue_recovery_after_restart_and_failed_job_retry(self):
+        png_bytes = self._make_sample_png(300, 300)
+        up = self.client.post(
+            "/api/files/upload",
+            data={"path": "home/", "file": (io.BytesIO(png_bytes), "recover.png")},
+            content_type="multipart/form-data",
+        )
+        uid = up.get_json()["UniqueID"]
+
+        # Simulate a job stuck in 'running' state when backend crashed/restarted
+        job = dbHandlers.claimNextPreviewJob()
+        self.assertIsNotNone(job)
+        self.assertEqual(job["Status"], "running")
+
+        # On backend restart, recoverInterruptedPreviewJobs resets it to 'pending'
+        recovered = dbHandlers.recoverInterruptedPreviewJobs()
+        self.assertEqual(recovered, 1)
+        reloaded = dbHandlers.getPreviewJobByUid(uid)
+        self.assertEqual(reloaded["Status"], "pending")
+        self.assertEqual(reloaded["RetryCount"], 1)
+
+        # Worker finishes the recovered job cleanly
+        self.assertTrue(overcast_main.previewWorker.process_one_job())
+        self.assertEqual(
+            self.client.get(f"/api/files/{uid}/preview-status").get_json()["status"],
+            "ready",
+        )
+
+        # Corrupt image triggers retries and eventually marks 'failed'
+        corrupt_up = self.client.post(
+            "/api/files/upload",
+            data={"path": "home/", "file": (io.BytesIO(b"not-a-valid-jpeg"), "broken.jpg")},
+            content_type="multipart/form-data",
+        )
+        bad_uid = corrupt_up.get_json()["UniqueID"]
+        for _ in range(3):
+            self.assertTrue(overcast_main.previewWorker.process_one_job())
+
+        bad_status = self.client.get(f"/api/files/{bad_uid}/preview-status").get_json()
+        self.assertEqual(bad_status["status"], "failed")
+        self.assertTrue(bad_status["error"])
+
+        # Manual retry endpoint re-queues cleanly
+        retry_res = self.client.post(f"/api/files/{bad_uid}/thumbnail/retry")
+        self.assertEqual(retry_res.status_code, 202)
+        self.assertEqual(dbHandlers.getPreviewJobByUid(bad_uid)["Status"], "pending")
+
+    def test_13_preview_preserved_on_rename_move_and_cleaned_on_delete(self):
+        png_bytes = self._make_sample_png(400, 400, (200, 100, 50))
+        up = self.client.post(
+            "/api/files/upload",
+            data={"path": "home/", "file": (io.BytesIO(png_bytes), "original.png")},
+            content_type="multipart/form-data",
+        )
+        old_uid = up.get_json()["UniqueID"]
+        self.assertTrue(overcast_main.previewWorker.process_one_job())
+        self.assertTrue(previewHandlers.getThumbnailPath(old_uid).exists())
+
+        # Rename & move to another folder -> thumbnail moves with file, stays ready
+        mv = self.client.put(
+            f"/api/files/{old_uid}/path",
+            json={"newPath": "home/archive/", "newName": "renamed.png"},
+        )
+        self.assertEqual(mv.status_code, 200)
+        new_uid = mv.get_json()["UniqueID"]
+        self.assertNotEqual(old_uid, new_uid)
+        self.assertFalse(previewHandlers.getThumbnailPath(old_uid).exists())
+        self.assertTrue(previewHandlers.getThumbnailPath(new_uid).exists())
+        self.assertEqual(
+            self.client.get(f"/api/files/{new_uid}/preview-status").get_json()["status"],
+            "ready",
+        )
+
+        # Trash and permanently delete -> thumbnail & job removed
+        self.assertEqual(self.client.delete(f"/api/files/{new_uid}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/trash/{new_uid}").status_code, 200)
+        self.assertFalse(previewHandlers.getThumbnailPath(new_uid).exists())
+        self.assertIsNone(dbHandlers.getPreviewJobByUid(new_uid))
+
+        # Security: invalid UIDs rejected on thumbnail endpoint
+        bad_uid_res = self.client.get("/api/files/bad..uid/thumbnail")
+        self.assertEqual(bad_uid_res.status_code, 400)
+        bad_thumb = self.client.get("/api/files/..%2F..%2Fetc/thumbnail")
+        self.assertIn(bad_thumb.status_code, (400, 404, 405))
 
 
 if __name__ == "__main__":

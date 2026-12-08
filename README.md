@@ -23,9 +23,19 @@
 - **Bulk File Operations:**
   - **Bulk Download (Streaming ZIP):** Packages all selected files and folders into a ZIP archive on disk on the backend (without loading files into RAM), streams it to the client through the background transfer manager, and automatically cleans up temporary server ZIP files upon completion or cancellation.
   - **Bulk Delete:** Moves all selected files and folders (including folder descendants) to Trash (or permanently deletes selected items from Trash) with confirmation and partial-failure reporting.
+- **Image & Video Thumbnail Previews (Persistent Background Queue):**
+  - Image thumbnails are generated with **Pillow** (preserving aspect ratio & EXIF orientation) and video frame thumbnails are extracted with **FFmpeg / FFprobe** (selecting a representative non-black frame near the start) without ever modifying original files.
+  - Thumbnail generation runs strictly asynchronously via a **SQLite-persisted job queue (`PreviewJobs`)** and **resource-aware background worker pool** — uploads return immediately without blocking.
+  - Supports **> 50 simultaneous media uploads** (`PREVIEW_BULK_THRESHOLD`, configurable): uploads finish first while thumbnails generate progressively based on CPU load, active uploads, and bounded video concurrency (`PREVIEW_MAX_CONCURRENT_VIDEOS=1`).
+  - Interrupted jobs automatically recover after backend restarts; thumbnails preserve associations on rename/move and are cleaned up on permanent delete.
+  - File cards display placeholders while pending and automatically swap in cached thumbnails (with HTTP `ETag` / `Cache-Control` caching) when ready.
+- **Backend Endpoint History:** Remembers previously connected backend URLs locally (normalizing URLs, preventing duplicates, never storing credentials, never hardcoding an IP), auto-reconnects to the last successful server on launch, and allows switching, adding, testing, or removing endpoints.
+- **File Sorting & Type Filtering:**
+  - Sort by **File Name** (case-insensitive A–Z / Z–A) or **Date Modified** (newest/oldest first), persisted locally, keeping folders grouped before files.
+  - Filter by **All Files**, **Images**, **Videos**, **Audio**, **Text Documents**, **PDFs**, or **Other Files** using MIME types and metadata while keeping folders navigable and ensuring bulk operations never affect hidden filtered-out files.
 - **Built-in Media & Text Tools:**
   - In-app text file creation and code/text editor.
-  - Inline image viewer, HTTP `Range`-enabled video player, and audio player.
+  - Inline image viewer, HTTP `Range`-enabled GStreamer/native video player with timeline scrubbing, and audio player.
   - Trash management with one-click restore or permanent deletion.
   - Obfuscated file-sharing links (`/sharing/<encoded>.file`).
 
@@ -75,34 +85,39 @@ Overcast/
 ├── backend/
 │   ├── main.py                      # Flask REST API, chunked uploads, bulk ZIP/delete
 │   ├── run.py                       # Direct Python entrypoint
-│   ├── requirements.txt             # Python dependencies (Flask, Gunicorn, Werkzeug, dotenv)
-│   ├── Dockerfile                   # Debian Bookworm Python 3.12 container definition
-│   ├── docker-compose.yml           # Docker Compose service & persistent volume mappings
-│   ├── .env.example                 # Default environment configuration
+│   ├── requirements.txt             # Python dependencies (Flask, Gunicorn, Werkzeug, dotenv, Pillow)
+│   ├── Dockerfile                   # Debian Bookworm Python 3.12 + FFmpeg container definition
+│   ├── docker-compose.yml           # Docker Compose service & unified persistent volume mount
+│   ├── .env.example                 # Default environment configuration (uploads, previews, workers)
 │   ├── .dockerignore                # Docker build context exclusions
 │   ├── setup.sh                     # One-command Debian Docker installer & manager
 │   ├── README.md                    # Backend deployment & API documentation
 │   ├── database/
-│   │   ├── dbHandlers.py            # SQLite handlers (Files, Trash, UploadSessions, UploadChunks)
+│   │   ├── dbHandlers.py            # SQLite handlers (Files, Trash, UploadSessions, UploadChunks, PreviewJobs)
 │   │   └── dbTrashHandlers.py       # Trash table helpers
 │   ├── functions/
-│   │   ├── previewHandlers.py       # Preview lookup helpers
+│   │   ├── previewHandlers.py       # Pillow & FFmpeg thumbnail generators and lifecycle helpers
+│   │   ├── previewWorker.py         # Persistent, resource-aware background preview job worker
 │   │   ├── stringPlay.py            # SHA-256 UID generation & share link encoding
 │   │   ├── textFileHandlers.py      # Atomic text file read/write utilities
 │   │   └── trashHandeling.py        # Soft-delete and restore wrappers
 │   └── tests/
-│       └── test_overcast_backend.py # Automated backend test suite
+│       └── test_overcast_backend.py # Automated backend test suite (13 tests)
 │
 ├── frontend/
 │   ├── pubspec.yaml                 # Flutter project manifest
 │   ├── build_overcast.sh            # Master build script for Backend, Linux, and Android
 │   ├── lib/
-│   │   ├── main.dart                # Overcast UI, multi-selection, drag-select, transfer panel
-│   │   ├── api.dart                 # HTTP/Dio client for standard, chunked, and bulk APIs
-│   │   ├── models.dart              # Data models (OvercastFile, UploadSessionInfo, etc.)
-│   │   └── transfer_manager.dart    # Non-blocking background transfer queue & chunk uploader
+│   │   ├── main.dart                # Overcast UI, multi-selection, thumbnails, sorting/filtering, history
+│   │   ├── api.dart                 # HTTP/Dio client for standard, chunked, bulk, and preview APIs
+│   │   ├── models.dart              # Data models (OvercastFile, PreviewStatusInfo, UploadSessionInfo, etc.)
+│   │   ├── transfer_manager.dart    # Non-blocking background transfer queue & chunk uploader
+│   │   ├── thumbnail_manager.dart   # Batched preview polling, LRU byte cache & ETag reuse
+│   │   ├── endpoint_history.dart    # Normalized persistent backend endpoint history manager
+│   │   ├── browser_preferences.dart # Sorting (Name/Date) & MIME-based category filtering controller
+│   │   └── desktop_video_player.dart # Linux GStreamer VideoPlayerPlatform & external player fallback
 │   ├── test/
-│   │   └── widget_test.dart         # Unit and integration tests for models & TransferManager
+│   │   └── widget_test.dart         # Unit & integration tests (models, transfers, history, sort/filter, thumbnails)
 │   ├── linux/                       # Linux desktop runner
 │   ├── windows/                     # Windows desktop runner
 │   └── android/                     # Android mobile runner
